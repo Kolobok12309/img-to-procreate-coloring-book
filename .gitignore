@@ -25,3 +25,4 @@ logs
 
 # verify script output
 verify-out
+.tmp
