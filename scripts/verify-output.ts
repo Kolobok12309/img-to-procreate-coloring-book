@@ -6,9 +6,10 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { gunzipSync, unzipSync, strFromU8 } from 'fflate'
 import { decompressBlock } from 'lz4js'
-import { processImage, defaultOptions } from '../app/lib/image'
+import { processImage, defaultOptions, mergeSmallRegions } from '../app/lib/image'
 import { buildColoringBook, compositeContourOnWhite, whitePixels } from '../app/lib/coloringBook'
 import { TILE, encodeTiles } from '../app/lib/procreate'
+import { checkAntlerSmoothing, checkConnectedTips, checkFacetBoundary } from './verify-facets'
 
 const outDir = process.argv[2] ?? 'verify-out'
 mkdirSync(outDir, { recursive: true })
@@ -55,6 +56,49 @@ check('thick dark fill enters palette', blob.palette.some(([r, g, b]) => Math.ma
 check('dark-ish blue fill kept as colour, not line', result.contour[(210 * W + 350) * 4 + 3] === 0)
 
 {
+  const width = 1741, height = 1920
+  const pixels = new Uint8ClampedArray(width * height * 4).fill(255)
+  // Eight pixels of black ink, shifting by a quarter pixel per row.
+  for (let y = 0; y < height; y++) {
+    const vertical = (y * width + 1400) * 4
+    pixels.fill(160, vertical, vertical + 3)
+    for (let dx = 1; dx <= 7; dx++) pixels.fill(0, vertical + dx * 4, vertical + dx * 4 + 3)
+    const start = 256 + y / 4
+    for (let x = Math.floor(start); x < start + 8; x++) {
+      const coverage = Math.min(x + 1, start + 8) - Math.max(x, start)
+      const offset = (y * width + x) * 4
+      pixels.fill(255 * (1 - coverage), offset, offset + 3)
+    }
+  }
+  const lines = processImage({ width, height, data: pixels }, defaultOptions)
+  let errors = 0, stains = 0
+  for (let offset = 0; offset < pixels.length; offset += 4) {
+    if (255 - Number(lines.contour[offset + 3]) !== pixels[offset]) errors++
+    if (lines.colored[offset] !== 255) stains++
+  }
+  check('straight strokes retain fractional ink coverage', errors === 0, `${errors} wrong pixels`)
+  check('ink edges leave a clean white reference', stains === 0, `${stains} stained pixels`)
+}
+
+{
+  const width = 128, height = 100
+  const pixels = new Uint8ClampedArray(width * height * 4)
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const noise = x % 2 ? 5 : -5
+    pixels.set([(x < 64 ? 100 : 220) + noise, 180, 130, 255], (y * width + x) * 4)
+  }
+  const smooth = processImage({ width, height, data: pixels }, defaultOptions)
+  let falseEdges = 0, missingEdges = 0
+  for (let i = 0; i < width * height; i++) {
+    const border = i % width === 63 || i % width === 64
+    if (border && !smooth.contour[i * 4 + 3]) missingEdges++
+    if (!border && smooth.contour[i * 4 + 3]) falseEdges++
+  }
+  check('colour noise creates no stripes and the sharp border survives',
+    falseEdges === 0 && missingEdges === 0, `${falseEdges} extra, ${missingEdges} missing`)
+}
+
+{
   const w2 = 900, h2 = 600
   const thickLine = new Uint8ClampedArray(w2 * h2 * 4).fill(255)
   const midFills: [number, number, number][] = [[70, 120, 220], [90, 190, 90]]
@@ -78,6 +122,34 @@ check('dark-ish blue fill kept as colour, not line', result.contour[(210 * W + 3
   const photo = processImage({ width: pw, height: ph, data: new Uint8ClampedArray(raw.subarray(8)) }, { ...defaultOptions, mode: 'auto' })
   check('auto picks generated contour for a photo (Unsplash via picsum)', photo.mode === 'generate', photo.mode)
 }
+
+{
+  const width = 512, height = 512
+  const pixels = new Uint8ClampedArray(width * height * 4)
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const distance = x - 120 - Math.floor(y / 4)
+    const color = distance < 0 ? [254, 203, 24] : distance < 2 ? [67, 82, 117] : [54, 83, 153]
+    pixels.set([...color, 255], (y * width + x) * 4)
+  }
+  const facets = processImage({ width, height, data: pixels }, defaultOptions)
+  check('a thin JPEG transition between two flat faces is not a third fill',
+    facets.palette.length === 2, JSON.stringify(facets.palette))
+  for (let y = 0; y < height; y++) {
+    const end = (y * width + 120 + Math.floor(y / 4)) * 4
+    pixels.fill(255, y * width * 4, end)
+    pixels.fill(255, end + 8, (y + 1) * width * 4)
+  }
+  const stripe = processImage({ width, height, data: pixels }, { ...defaultOptions, mode: 'generate' })
+  check('a narrow stripe alone on white is preserved', stripe.colored[120 * 4] === 67)
+}
+
+const facetsCheck = checkFacetBoundary()
+check('thin tips stay attached in both directions without filling the gap or keeping specks', checkConnectedTips())
+const tip = Int32Array.of(0, 0, 2, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+mergeSmallRegions(tip, 5, 4, 6)
+check('merging adjacent specks leaves no detached dot at the canvas edge', tip.every(label => label === 0))
+check('smoothing removes gold edge noise but retains small contrasting details at fixed palette size', checkAntlerSmoothing())
+check('JPEG fringe does not borrow a distant fill or double the outline', facetsCheck.ok, facetsCheck.detail)
 
 const gen = processImage({ width: W, height: H, data }, { ...defaultOptions, colors: 5, mode: 'generate' })
 let genPx = 0
