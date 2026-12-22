@@ -6,10 +6,10 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { gunzipSync, unzipSync, strFromU8 } from 'fflate'
 import { decompressBlock } from 'lz4js'
-import { processImage, defaultOptions } from '../app/lib/image'
+import { processImage, defaultOptions, mergeSmallRegions } from '../app/lib/image'
 import { buildColoringBook, compositeContourOnWhite, whitePixels } from '../app/lib/coloringBook'
 import { TILE, encodeTiles } from '../app/lib/procreate'
-import { checkFacetBoundary } from './verify-facets'
+import { checkAntlerSmoothing, checkConnectedTips, checkFacetBoundary } from './verify-facets'
 
 const outDir = process.argv[2] ?? 'verify-out'
 mkdirSync(outDir, { recursive: true })
@@ -144,6 +144,11 @@ check('dark-ish blue fill kept as colour, not line', result.contour[(210 * W + 3
 }
 
 const facetsCheck = checkFacetBoundary()
+check('thin tips stay attached in both directions without filling the gap or keeping specks', checkConnectedTips())
+const tip = Int32Array.of(0, 0, 2, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+mergeSmallRegions(tip, 5, 4, 6)
+check('merging adjacent specks leaves no detached dot at the canvas edge', tip.every(label => label === 0))
+check('smoothing removes gold edge noise but retains small contrasting details at fixed palette size', checkAntlerSmoothing())
 check('JPEG fringe does not borrow a distant fill or double the outline', facetsCheck.ok, facetsCheck.detail)
 
 const gen = processImage({ width: W, height: H, data }, { ...defaultOptions, colors: 5, mode: 'generate' })

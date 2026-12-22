@@ -1,9 +1,11 @@
-import { cleanTransitions, distinctFills, isFlatSample, recoverInk, smoothFills } from './edges'
+import { attachSimilarRegions, cleanTransitions, distinctFills, isFlatSample, recoverInk, smoothFills, patchFilter } from './edges'
 
 export type ContourMode = 'auto' | 'lineart' | 'generate'
 
 export interface ProcessOptions {
   colors: number
+  /** 0 disables smoothing, 1 filters pixel noise, 2–5 also join similar patches. */
+  smoothing: number
   mode: ContourMode
   /** Lineart: L* below which a pixel is fully treated as outline (0..100). */
   lineThreshold: number
@@ -16,6 +18,7 @@ export interface ProcessOptions {
 
 export const defaultOptions: ProcessOptions = {
   colors: 16,
+  smoothing: 3,
   mode: 'auto',
   lineThreshold: 35,
   lineWidth: 2,
@@ -216,8 +219,8 @@ function labToRgb(l: number, a: number, b: number): [number, number, number] {
   }) as [number, number, number]
 }
 
-export function mergeSmallRegions(labels: Int32Array, width: number, height: number, minArea: number, skip?: Uint8Array) {
-  if (minArea <= 1) return
+export function mergeSmallRegions(labels: Int32Array, width: number, height: number, minArea: number, skip?: Uint8Array, filter?: ReturnType<typeof patchFilter>) {
+  if (minArea <= 1 && !filter?.area) return
   const n = width * height
   const comp = new Int32Array(n).fill(-1)
   const stack = new Int32Array(n)
@@ -240,16 +243,31 @@ export function mergeSmallRegions(labels: Int32Array, width: number, height: num
     }
     compPixels.push(px)
   }
-  for (const px of compPixels) {
-    if (px.length >= minArea) continue
+  const attached = filter && minArea > 1
+    ? attachSimilarRegions({ width, labels, component: comp, pixels: compPixels, minArea }, filter, stack)
+    : undefined
+  const limit = Math.max(minArea, filter?.area ?? 0)
+  for (const [id, px] of compPixels.entries()) {
+    if (px.length >= limit || attached?.[id]) continue
     const votes = new Map<number, number>()
+    let hasStableNeighbor = false
     const own = labels[px[0]!]!
     for (const i of px) {
       const x = i % width
       for (const j of [x > 0 ? i - 1 : -1, x < width - 1 ? i + 1 : -1, i - width, i + width]) {
         if (j < 0 || j >= n || (skip && skip[j])) continue
         const l = labels[j]!
-        if (l !== own) votes.set(l, (votes.get(l) ?? 0) + 1)
+        if (l === own) continue
+        const adjacentSize = compPixels[Number(comp[j])]?.length ?? 0
+        if (px.length >= minArea && (adjacentSize <= px.length || !filter?.similar(own, l))) continue
+        // A speck that borrows another speck's colour can be stranded
+        // when that neighbour is later merged into the background.
+        if (adjacentSize >= minArea && !hasStableNeighbor) {
+          votes.clear()
+          hasStableNeighbor = true
+        }
+        if (hasStableNeighbor && adjacentSize < minArea) continue
+        votes.set(l, (votes.get(l) ?? 0) + 1)
       }
     }
     let best = own, bv = 0
@@ -364,7 +382,8 @@ export function processImage(img: RGBAImage, opts: ProcessOptions): ProcessResul
   }
 
   const raster = { width, height, rgb }
-  smoothFills(raster, isLine)
+  const level = Math.max(0, Math.min(5, Math.round(opts.smoothing ?? defaultOptions.smoothing)))
+  if (level > 0) smoothFills(raster, isLine)
   // Sample non-outline pixels for k-means (outline colours never enter the palette).
   const rand = mulberry32((opts.seed ?? 1) * 7919)
   const maxSamples = 40000
@@ -394,6 +413,12 @@ export function processImage(img: RGBAImage, opts: ProcessOptions): ProcessResul
   const centers = useInteriors ? flat : distinctFills(kmeans(Float32Array.from(samples), k, opts.seed))
   const kk = centers.length / 3
 
+  // Classify flat artwork at higher colour resolution before reducing it
+  // to the requested palette. A single facet then maps to one swatch even
+  // when its JPEG noise straddles the boundary between two final swatches.
+  const guide = useInteriors && level >= 2 && k < 30
+    ? distinctFills(kmeans(Float32Array.from(interiors), 30, opts.seed, 16, true))
+    : centers
   const cache = new Int16Array(1 << 18).fill(-1)
   const labels = new Int32Array(n)
   for (let i = 0; i < n; i++) {
@@ -403,14 +428,21 @@ export function processImage(img: RGBAImage, opts: ProcessOptions): ProcessResul
     let c = cache[key]!
     if (c < 0) {
       const lab = rgbToLab(r, g, b)
-      c = nearest(centers, kk, lab[0], lab[1], lab[2])
+      c = nearest(guide, guide.length / 3, lab[0], lab[1], lab[2])
       cache[key] = c
     }
     labels[i] = c
   }
-  if (useInteriors && kk > 2 && opts.minRegion > 1) cleanTransitions(raster, labels)
+  if (level > 0 && useInteriors && guide.length > 6 && opts.minRegion > 1) cleanTransitions(raster, labels)
   if (mode === 'lineart') propagateLabels(labels, width, height)
-  mergeSmallRegions(labels, width, height, opts.minRegion)
+  if (guide !== centers) {
+    const swatches = new Int32Array(guide.length / 3)
+    for (let i = 0; i < guide.length; i += 3) {
+      swatches[i / 3] = nearest(centers, kk, Number(guide[i]), Number(guide[i + 1]), Number(guide[i + 2]))
+    }
+    for (let i = 0; i < n; i++) labels[i] = Number(swatches[Number(labels[i])])
+  }
+  mergeSmallRegions(labels, width, height, opts.minRegion, undefined, patchFilter(centers, level))
 
   const used = new Uint32Array(kk)
   for (let i = 0; i < n; i++) used[labels[i]!]!++

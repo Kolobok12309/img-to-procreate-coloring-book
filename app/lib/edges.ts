@@ -4,6 +4,77 @@ interface Raster {
   readonly rgb: Uint8Array
 }
 
+// Only small, low-contrast patches qualify. Precompute the colour pairs
+// once per image rather than measuring Lab distance on every boundary.
+export function patchFilter(centers: Float32Array, level: number) {
+  // Even with smoothing off, the area filter needs to distinguish an
+  // extension of a similar fill from an isolated speck on the background.
+  const tolerance = Math.max(8, 4 * level)
+  const count = centers.length / 3
+  const pairs = new Uint8Array(count * count)
+  for (let a = 0; a < count; a++) for (let b = 0; b < count; b++) {
+    let distance = 0
+    for (let c = 0; c < 3; c++) {
+      distance += (Number(centers[a * 3 + c]) - Number(centers[b * 3 + c])) ** 2
+    }
+    if (distance <= tolerance ** 2) pairs[a * count + b] = 1
+  }
+  return {
+    area: level < 2 ? 0 : (6 * level) ** 2,
+    similar: (a: number, b: number) => pairs[a * count + b] === 1,
+  }
+}
+
+interface RegionMap {
+  readonly width: number
+  readonly labels: Int32Array
+  readonly component: Int32Array
+  readonly pixels: readonly number[][]
+  readonly minArea: number
+}
+
+// Grow stable fills through chains of small, similar-coloured regions before
+// ordinary border voting. Compare with the seed colour throughout: a series
+// of slight changes must not bridge two contrasting fills.
+export function attachSimilarRegions(map: RegionMap, filter: ReturnType<typeof patchFilter>, queue: Int32Array) {
+  const { width, labels, component, pixels, minArea } = map
+  const attached = new Uint8Array(pixels.length)
+  let end = 0
+  function extend(i: number, j: number) {
+    const id = component[j] ?? -1
+    const region = pixels[id]
+    if (!region || region.length >= minArea || attached[id]) return
+    const seed = Number(labels[i])
+    if (!filter.similar(seed, Number(labels[j]))) return
+    attached[id] = 1
+    queue[end++] = id
+    for (const p of region) labels[p] = seed
+  }
+  // Only inspect small components to find seeds. Large flat backgrounds
+  // can account for most of a high-resolution canvas.
+  for (const [id, region] of pixels.entries()) {
+    if (region.length >= minArea) continue
+    for (const i of region) {
+      const x = i % width
+      for (const j of [x ? i - 1 : -1, x + 1 < width ? i + 1 : -1, i - width, i + width]) {
+        if ((pixels[component[j] ?? -1]?.length ?? 0) >= minArea) extend(j, i)
+        if (attached[id]) break
+      }
+      if (attached[id]) break
+    }
+  }
+  for (let head = 0; head < end; head++) {
+    for (const i of pixels[Number(queue[head])] ?? []) {
+      const x = i % width
+      if (x) extend(i, i - 1)
+      if (x + 1 < width) extend(i, i + 1)
+      extend(i, i - width)
+      extend(i, i + width)
+    }
+  }
+  return attached
+}
+
 // JPEG chroma bleed can extend several pixels beyond the actual boundary.
 export function isFlatSample({ width, height, rgb }: Raster, i: number) {
   const x = i % width

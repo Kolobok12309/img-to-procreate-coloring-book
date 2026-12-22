@@ -23,6 +23,7 @@ interface Item {
 
 const ACCEPT = ['image/png', 'image/jpeg', 'image/webp']
 const items = ref<Item[]>([])
+const stopWatching = new WeakMap<Item, () => void>()
 const activeId = ref<number | null>(null)
 const view = ref<View>('result')
 const dragging = ref(false)
@@ -57,6 +58,17 @@ function addFiles(files: FileList | File[] | null | undefined) {
     })
     items.value.push(item)
     activeId.value = item.id
+    stopWatching.set(item, watch(
+      () => [JSON.stringify(item.options), item.maxSide, item.name],
+      (_, __, onCleanup) => {
+        item.requestToken++
+        item.busy = true
+        item.error = null
+        revoke(item)
+        const timer = setTimeout(() => run(item), 350)
+        onCleanup(() => clearTimeout(timer))
+      },
+    ))
     run(item)
   }
 }
@@ -84,9 +96,15 @@ function revoke(item: Item) {
   item.swatchesUrl = null
 }
 
-function remove(item: Item) {
+function dispose(item: Item) {
+  stopWatching.get(item)?.()
+  item.requestToken++
   revoke(item)
   URL.revokeObjectURL(item.originalUrl)
+}
+
+function remove(item: Item) {
+  dispose(item)
   items.value = items.value.filter(i => i.id !== item.id)
   if (activeId.value === item.id) activeId.value = items.value.at(-1)?.id ?? null
 }
@@ -97,7 +115,9 @@ async function run(item: Item) {
   item.error = null
   try {
     if (!item.image || item.decodedSide !== item.maxSide) {
-      item.image = markRaw(await decodeImage(item.file, item.maxSide))
+      const decoded = await decodeImage(item.file, item.maxSide)
+      if (token !== item.requestToken) return
+      item.image = markRaw(decoded)
       item.decodedSide = item.maxSide
     }
     const result = await convert(item.image, item.options, item.name)
@@ -114,18 +134,6 @@ async function run(item: Item) {
     if (token === item.requestToken) item.busy = false
   }
 }
-
-let timer: ReturnType<typeof setTimeout> | undefined
-watch(
-  () => active.value && [JSON.stringify(active.value.options), active.value.maxSide],
-  (now, before) => {
-    if (!now || !before || !active.value) return
-    const item = active.value
-    clearTimeout(timer)
-    timer = setTimeout(() => run(item), 350)
-  },
-)
-watch(activeId, () => clearTimeout(timer))
 
 function draw() {
   const el = canvas.value
@@ -157,7 +165,10 @@ function formatSize(bytes: number) {
 }
 
 onMounted(() => window.addEventListener('paste', onPaste))
-onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
+onBeforeUnmount(() => {
+  window.removeEventListener('paste', onPaste)
+  items.value.forEach(dispose)
+})
 </script>
 
 <template>
@@ -201,12 +212,22 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
       <aside class="panel">
         <label class="field">
           <span>Название</span>
-          <input v-model.lazy="active.name" type="text" @change="run(active)">
+          <input v-model.lazy="active.name" type="text">
         </label>
 
         <div class="field">
           <span>Цветов в палитре: <b>{{ active.options.colors }}</b></span>
           <input v-model.number="active.options.colors" type="range" min="2" max="30" data-testid="colors">
+        </div>
+
+        <div class="field">
+          <span><label for="smoothing">Сглаживание цветов</label>: <b>{{ active.options.smoothing || 'выкл.' }}</b></span>
+          <input
+            id="smoothing" v-model.number="active.options.smoothing"
+            type="range" min="0" max="5" step="1" data-testid="smoothing"
+            aria-describedby="smoothing-hint"
+          >
+          <small id="smoothing-hint" class="hint">Выше — меньше цветового шума, но могут исчезнуть мелкие детали.</small>
         </div>
 
         <fieldset class="field">
@@ -253,7 +274,7 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
             :href="active.procreateUrl ?? undefined"
             :download="`${active.name}.procreate`"
             data-testid="dl-procreate"
-          >Скачать .procreate<small v-if="active.result"> · {{ formatSize(active.result.procreate.byteLength) }}</small></a>
+          >Скачать .procreate<small v-if="active.procreateUrl && active.result"> · {{ formatSize(active.result.procreate.byteLength) }}</small></a>
           <a
             class="btn"
             :class="{ disabled: !active.swatchesUrl || active.busy }"

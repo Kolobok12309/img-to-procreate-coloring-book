@@ -52,6 +52,10 @@ body { margin: 0; }
   font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff;
 }
 .field input[type=range] { width: 100%; accent-color: var(--accent); }
+.field input[type=range]:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+@media (pointer: coarse) {
+  .field input[type=range] { min-height: 44px; margin: 0; }
+}
 .radio { display: flex; gap: 8px; align-items: center; font-size: 14px; padding: 2px 0; }
 .radio input { accent-color: var(--accent); }
 .hint { color: var(--muted); font-size: 12px; }
