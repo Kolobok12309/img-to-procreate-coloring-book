@@ -1,3 +1,5 @@
+import { cleanTransitions, distinctFills, isFlatSample, recoverInk, smoothFills } from './edges'
+
 export type ContourMode = 'auto' | 'lineart' | 'generate'
 
 export interface ProcessOptions {
@@ -133,7 +135,7 @@ export function detectLineart(width: number, height: number, L: Float32Array, th
   return flat / Math.max(light, 1) > 0.8
 }
 
-export function kmeans(samples: Float32Array, k: number, seed = 1, iterations = 16): Float32Array {
+export function kmeans(samples: Float32Array, k: number, seed = 1, iterations = 16, spread = false): Float32Array {
   const m = samples.length / 3
   const rand = mulberry32(seed)
   const centers = new Float32Array(k * 3)
@@ -152,8 +154,16 @@ export function kmeans(samples: Float32Array, k: number, seed = 1, iterations = 
       sum += dist[i]!
     }
     if (sum === 0) break
-    let r = rand() * sum, pick = m - 1
-    for (let i = 0; i < m; i++) { r -= dist[i]!; if (r <= 0) { pick = i; break } }
+    let pick = 0
+    if (spread) {
+      // Interior samples exclude transition noise. Seed contrasting facets
+      // before allocating additional shades to the largest flat regions.
+      for (let i = 1; i < m; i++) if (Number(dist[i]) > Number(dist[pick])) pick = i
+    }
+    else {
+      let r = rand() * sum
+      for (; pick < m - 1; pick++) { r -= dist[pick]!; if (r <= 0) break }
+    }
     centers.set(samples.subarray(pick * 3, pick * 3 + 3), have * 3)
   }
   const kk = have
@@ -330,7 +340,6 @@ export function processImage(img: RGBAImage, opts: ProcessOptions): ProcessResul
   const thr = opts.lineThreshold
   const mode = opts.mode === 'auto' ? (detectLineart(width, height, L, thr) ? 'lineart' : 'generate') : opts.mode
 
-  const soft = 15
   const isLine = new Uint8Array(n)
   const lineAlpha = new Uint8Array(n)
   if (mode === 'lineart') {
@@ -345,33 +354,44 @@ export function processImage(img: RGBAImage, opts: ProcessOptions): ProcessResul
     for (let i = 0; i < n; i++) notThick[i] = thick[i] ? 0 : 1
     const nearCore = chessboardDistance(notThick, width, height)
     for (let i = 0; i < n; i++) if (isLine[i] && nearCore[i]! <= k) isLine[i] = 0
-    const notLine = new Uint8Array(n)
-    for (let i = 0; i < n; i++) notLine[i] = isLine[i] ? 0 : 1
-    const toLine = chessboardDistance(notLine, width, height)
-    for (let i = 0; i < n; i++) {
-      const l = L[i]!
-      if (isLine[i]) lineAlpha[i] = 255
-      else if (l < thr + soft && toLine[i]! <= 2) lineAlpha[i] = Math.round(255 * Math.min(1, (thr + soft - l) / soft))
+    recoverInk({ width, height, rgb }, { isLine, nearCore, radius: k }, lineAlpha)
+    if (lineAlpha.every(a => a > 0)) {
+      // No exposed fill to propagate under the ink.
+      isLine.fill(0)
+      rgb.fill(255)
     }
+    else isLine.set(lineAlpha)
   }
 
+  const raster = { width, height, rgb }
+  smoothFills(raster, isLine)
   // Sample non-outline pixels for k-means (outline colours never enter the palette).
   const rand = mulberry32((opts.seed ?? 1) * 7919)
   const maxSamples = 40000
   let candidates = 0
-  for (let i = 0; i < n; i++) if (!isLine[i] && lineAlpha[i]! < 128) candidates++
+  for (let i = 0; i < n; i++) if (!isLine[i]) candidates++
   const stride = Math.max(1, candidates / maxSamples)
   const samples: number[] = []
+  const interiors: number[] = []
   let acc = 0
   for (let i = 0; i < n; i++) {
-    if (isLine[i] || lineAlpha[i]! >= 128) continue
+    if (isLine[i]) continue
     acc += 1
     if (acc >= stride) {
       acc -= stride
-      if (rand() < 0.999) samples.push(...rgbToLab(rgb[i * 3]!, rgb[i * 3 + 1]!, rgb[i * 3 + 2]!))
+      if (rand() >= 0.999) continue
+      const lab = rgbToLab(rgb[i * 3]!, rgb[i * 3 + 1]!, rgb[i * 3 + 2]!)
+      samples.push(...lab)
+      if (mode === 'generate' && isFlatSample(raster, i)) interiors.push(...lab)
     }
   }
-  const centers = kmeans(Float32Array.from(samples), k, opts.seed ?? 1)
+  // Keep the full sample for photos and detailed drawings.
+  const flat = interiors.length > samples.length * 0.7
+    ? distinctFills(kmeans(Float32Array.from(interiors), k, opts.seed, 16, true))
+    : null
+  // When only the background is flat, narrow strokes are the subject.
+  const useInteriors = flat !== null && flat.length >= 6
+  const centers = useInteriors ? flat : distinctFills(kmeans(Float32Array.from(samples), k, opts.seed))
   const kk = centers.length / 3
 
   const cache = new Int16Array(1 << 18).fill(-1)
@@ -388,9 +408,8 @@ export function processImage(img: RGBAImage, opts: ProcessOptions): ProcessResul
     }
     labels[i] = c
   }
-  // Anti-aliased line edges should take the colour of the region, not a muddy average.
-  if (mode === 'lineart') for (let i = 0; i < n; i++) if (lineAlpha[i]! >= 128) labels[i] = -1
-  propagateLabels(labels, width, height)
+  if (useInteriors && kk > 2 && opts.minRegion > 1) cleanTransitions(raster, labels)
+  if (mode === 'lineart') propagateLabels(labels, width, height)
   mergeSmallRegions(labels, width, height, opts.minRegion)
 
   const used = new Uint32Array(kk)
