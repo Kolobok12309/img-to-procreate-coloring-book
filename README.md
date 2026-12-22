@@ -1,5 +1,7 @@
 # Раскраска для Procreate
 
+[Playground](https://kolobok12309.github.io/img-to-procreate-coloring-book/)
+
 Веб-приложение (Nuxt 4 / Vue 3, только фронтенд), которое превращает PNG / JPG / WEBP в набор для раскрашивания в Procreate:
 
 - **`.procreate`** со слоями (сверху вниз):
